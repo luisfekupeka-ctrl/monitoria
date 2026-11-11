@@ -132,33 +132,43 @@ export function Loans() {
 
   const inputRef = useRef<HTMLInputElement>(null);
 
+  const debounceTimerRef = useRef<NodeJS.Timeout | null>(null);
+
+  const debouncedFetchData = () => {
+    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    debounceTimerRef.current = setTimeout(() => {
+      fetchData();
+    }, 400);
+  };
+
   useEffect(() => {
     fetchData();
 
-    // Auto-polling interval every 15 seconds to ensure synchronization
+    // Auto-polling interval every 45 seconds to ensure synchronization without overloading
     const pollInterval = setInterval(() => {
       fetchData();
-    }, 15000);
+    }, 45000);
 
-    // Supabase Realtime channel for instant reactive updates
+    // Supabase Realtime channel for instant reactive updates with debounced re-fetch
     const channel = supabase
       .channel('loans-realtime-sync')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'teacher_requests' }, () => {
-        fetchData();
+        debouncedFetchData();
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'schedules' }, () => {
-        fetchData();
+        debouncedFetchData();
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'loans' }, () => {
-        fetchData();
+        debouncedFetchData();
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'notebooks' }, () => {
-        fetchData();
+        debouncedFetchData();
       })
       .subscribe();
 
     return () => {
       clearInterval(pollInterval);
+      if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
       supabase.removeChannel(channel);
     };
   }, []);
@@ -538,13 +548,15 @@ export function Loans() {
       returnDeadline: returnDeadline || undefined
     };
 
+    const opId = user?.id || user?.username || 'monitor';
+    const opName = user?.name || user?.username || 'Monitor';
     const loanId = Date.now().toString();
     const sbLoan = {
       id: loanId,
       beneficiary_id: selectedBeneficiaryId,
       beneficiary_name: beneficiary?.name || 'N/A',
-      operator_id: user?.id,
-      operator_name: user?.name,
+      operator_id: opId,
+      operator_name: opName,
       status: 'active',
       loan_date: new Date().toISOString(),
       return_deadline: returnDeadline || null
@@ -564,7 +576,7 @@ export function Loans() {
       }
 
       if (newLoan) {
-        // Insert loan items
+        // Insert loan items in batch
         const sbItems = selectedItems.map(code => ({
           loan_id: newLoan.id,
           notebook_code: code
@@ -576,20 +588,29 @@ export function Loans() {
            alert('Aviso: empréstimo criado, mas falha ao salvar os itens: ' + itemsError.message);
         }
 
-        // Update notebooks status
-        await Promise.all(selectedItems.map(async (code) => {
-          const cleanCode = code.trim().toUpperCase();
-          const nb = notebooks.find(n => n.code.trim().toUpperCase() === cleanCode);
-          if (nb) {
-            return supabase.from('notebooks')
-              .update({ status: 'loaned' })
-              .eq('id', nb.id);
+        // Update all selected notebooks to 'loaned' in a single batch query
+        const notebookIdsToUpdate = selectedItems
+          .map(code => {
+            const cleanCode = code.trim().toUpperCase();
+            return notebooks.find(n => (n.code || '').trim().toUpperCase() === cleanCode)?.id;
+          })
+          .filter(Boolean) as string[];
+
+        if (notebookIdsToUpdate.length > 0) {
+          const { error: nbUpdateError } = await supabase
+            .from('notebooks')
+            .update({ status: 'loaned' })
+            .in('id', notebookIdsToUpdate);
+
+          if (nbUpdateError) {
+            console.error("Erro ao atualizar status dos notebooks:", nbUpdateError);
           }
-        }));
+        }
 
         setSuccess('Empréstimo realizado com sucesso!');
         setSelectedBeneficiaryId('');
         setReturnDeadline('');
+        setSelectedItems([]);
         setIsLoanModalOpen(false);
         fetchData();
       }
@@ -650,14 +671,16 @@ export function Loans() {
 
   const handleStartSchedule = async (schedule: any) => {
     try {
+      const opId = user?.id || user?.username || schedule.created_by || 'monitor';
+      const opName = user?.name || user?.username || schedule.created_by || 'Monitor';
       const loanId = Date.now().toString();
       const beneficiary = beneficiaries.find(b => b.id === schedule.professor_id);
       const sbLoan = {
         id: loanId,
         beneficiary_id: schedule.professor_id,
         beneficiary_name: beneficiary?.name || 'N/A',
-        operator_id: user?.id,
-        operator_name: user?.name,
+        operator_id: opId,
+        operator_name: opName,
         status: 'active',
         loan_date: new Date().toISOString(),
         return_deadline: schedule.return_deadline
@@ -674,15 +697,18 @@ export function Loans() {
       const { error: liError } = await supabase.from('loan_items').insert(loanItems);
       if (liError) throw liError;
 
-      // Update notebooks status to loaned
+      // Update notebooks status to loaned in batch
       if (schedule.equipment_codes?.length > 0) {
-        await Promise.all(schedule.equipment_codes.map(async (code: string) => {
-          const cleanCode = code.trim().toUpperCase();
-          const nb = notebooks.find(n => (n.code || '').trim().toUpperCase() === cleanCode);
-          if (nb) {
-            return supabase.from('notebooks').update({ status: 'loaned' }).eq('id', nb.id);
-          }
-        }));
+        const notebookIds = schedule.equipment_codes
+          .map((code: string) => {
+            const cleanCode = code.trim().toUpperCase();
+            return notebooks.find(n => (n.code || '').trim().toUpperCase() === cleanCode)?.id;
+          })
+          .filter(Boolean) as string[];
+
+        if (notebookIds.length > 0) {
+          await supabase.from('notebooks').update({ status: 'loaned' }).in('id', notebookIds);
+        }
       }
 
       // Delete the schedule since it has now been started as a loan
@@ -694,6 +720,7 @@ export function Loans() {
         .update({ status: 'completed' })
         .eq('professor_id', schedule.professor_id)
         .eq('scheduled_date', schedule.scheduled_date)
+        .eq('start_time', schedule.start_time)
         .in('status', ['prepared', 'approved', 'pending']);
 
       setSuccess('Agendamento iniciado com sucesso!');
@@ -851,36 +878,52 @@ export function Loans() {
     }
   };
 
-  // Filter and sort items for the modal grid using natural sort
-  const modalItems = notebooks
-    .filter(n => n.type === activeType)
-    .filter(n => {
-      // If loaning, check if item is already loaned
-      const isAlreadyLoaned = activeLoans.some(l => l.items.includes(n.code));
-      if (isAlreadyLoaned) return false;
+  // Precompute set of codes that are actively loaned or scheduled for now to avoid O(N*M) lag on renders
+  const unavailableCodesSet = useMemo(() => {
+    const set = new Set<string>();
+    
+    // Add actively loaned items
+    for (const l of activeLoans) {
+      if (Array.isArray(l.items)) {
+        for (const item of l.items) {
+          if (item) set.add(item.trim().toUpperCase());
+        }
+      }
+    }
 
-      // Check if scheduled for NOW
-      const now = new Date();
-      const todayStr = getLocalDateString(now);
-      const isScheduledNow = schedules.some(s => {
-        if (!s || s.status !== 'pending') return false;
-        const isToday = s.scheduled_date === todayStr;
-        if (!isToday) return false;
+    // Add items scheduled for right now
+    const now = new Date();
+    const todayStr = getLocalDateString(now);
+    for (const s of schedules) {
+      if (!s || s.status !== 'pending') continue;
+      if (s.scheduled_date !== todayStr) continue;
 
-        const timeStr = s.start_time?.includes('T') ? s.start_time : `${todayStr}T${s.start_time}`;
-        const start = new Date(timeStr);
-        const deadline = s.return_deadline ? new Date(`${todayStr}T${s.return_deadline}`) : null;
-        
-        const isAfterStart = !isNaN(start.getTime()) ? now >= start : true;
-        const isBeforeEnd = deadline && !isNaN(deadline.getTime()) ? now < deadline : true;
-        const eqCodes: string[] = Array.isArray(s.equipment_codes) ? s.equipment_codes : [];
-        
-        return isAfterStart && isBeforeEnd && eqCodes.includes(n.code);
-      });
-      
-      return !isScheduledNow;
-    })
-    .sort((a, b) => (a.code || '').localeCompare(b.code || '', undefined, { numeric: true }));
+      const timeStr = s.start_time?.includes('T') ? s.start_time : `${todayStr}T${s.start_time}`;
+      const start = new Date(timeStr);
+      const deadline = s.return_deadline ? new Date(`${todayStr}T${s.return_deadline}`) : null;
+      const isAfterStart = !isNaN(start.getTime()) ? now >= start : true;
+      const isBeforeEnd = deadline && !isNaN(deadline.getTime()) ? now < deadline : true;
+
+      if (isAfterStart && isBeforeEnd && Array.isArray(s.equipment_codes)) {
+        for (const c of s.equipment_codes) {
+          if (c) set.add(c.trim().toUpperCase());
+        }
+      }
+    }
+
+    return set;
+  }, [activeLoans, schedules]);
+
+  // Filter and sort items for the modal grid using natural sort - memoized to prevent input freezing
+  const modalItems = useMemo(() => {
+    return notebooks
+      .filter(n => n.type === activeType)
+      .filter(n => {
+        const code = (n.code || '').trim().toUpperCase();
+        return !unavailableCodesSet.has(code);
+      })
+      .sort((a, b) => (a.code || '').localeCompare(b.code || '', undefined, { numeric: true }));
+  }, [notebooks, activeType, unavailableCodesSet]);
 
   return (
     <motion.div 
@@ -1594,9 +1637,8 @@ export function Loans() {
                       >
                         <option value="">Selecione...</option>
                          {beneficiaries
-                           .filter(b => ['professor', 'collaborator', 'usuario', 'user'].includes(b.type))
                            .map(b => (
-                             <option key={b.id} value={b.id}>{b.name} ({b.type})</option>
+                             <option key={b.id} value={b.id}>{b.name} ({b.type === 'location' ? 'Local' : b.type === 'professor' ? 'Professor' : b.type === 'collaborator' ? 'Colaborador' : b.type === 'student' ? 'Aluno' : b.type})</option>
                            ))}
                       </select>
                     </div>
