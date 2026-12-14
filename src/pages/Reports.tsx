@@ -14,7 +14,7 @@ import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { Product, Loan, StockMovement } from '../types';
 import { cn, formatDate, formatTime } from '../lib/utils';
-import { supabase } from '../lib/supabase';
+import { supabase, fetchAllRows } from '../lib/supabase';
 
 export function Reports() {
   const [products, setProducts] = useState<Product[]>([]);
@@ -24,9 +24,9 @@ export function Reports() {
   useEffect(() => {
     const fetchData = async () => {
       const [pRes, lRes, mRes] = await Promise.all([
-        supabase.from('products').select('*'),
-        supabase.from('loans').select('*, beneficiary:professors(name), loan_items(notebook_code)'),
-        supabase.from('stock_movements').select('*')
+        fetchAllRows<any>('products', 'id, name, category, code, quantity, min_quantity, unit', { orderBy: 'name' }),
+        supabase.from('loans').select('id, beneficiary_id, beneficiary_name, loan_date, return_date, operator_id, operator_name, status, beneficiary:professors(name), loan_items(notebook_code)').order('loan_date', { ascending: false }).limit(500),
+        supabase.from('stock_movements').select('id, product_id, product_name, type, quantity, date, operator_name, beneficiary_name').order('date', { ascending: false }).limit(500)
       ]);
 
       if (pRes.data) setProducts(pRes.data.map(p => ({
@@ -204,14 +204,24 @@ export function Reports() {
       cutoffDate.setHours(0, 0, 0, 0);
       const isoCutoff = cutoffDate.toISOString();
 
-      // 1. Clear returned loans older than cutoff
-      const { error: loanError } = await supabase
+      const dateCutoff = isoCutoff.slice(0, 10);
+
+      // 1. Clear loan_items + returned loans older than cutoff
+      const { data: oldLoans } = await supabase
         .from('loans')
-        .delete()
-        .eq('status', 'returned')
+        .select('id')
+        .in('status', ['returned', 'completed', 'returned_partial'])
         .lt('loan_date', isoCutoff);
 
-      if (loanError) throw loanError;
+      if (oldLoans && oldLoans.length > 0) {
+        const oldLoanIds = oldLoans.map(l => l.id);
+        await supabase.from('loan_items').delete().in('loan_id', oldLoanIds);
+        const { error: loanError } = await supabase
+          .from('loans')
+          .delete()
+          .in('id', oldLoanIds);
+        if (loanError) throw loanError;
+      }
 
       // 2. Clear stock movements older than cutoff
       const { error: movError } = await supabase
@@ -220,6 +230,12 @@ export function Reports() {
         .lt('date', isoCutoff);
 
       if (movError) throw movError;
+
+      // 3. Clear old schedules & teacher requests older than cutoff
+      await Promise.all([
+        supabase.from('schedules').delete().lt('scheduled_date', dateCutoff),
+        supabase.from('teacher_requests').delete().lt('scheduled_date', dateCutoff)
+      ]);
 
       alert('✨ Sistema limpo com sucesso! O histórico do mês anterior foi removido.');
       window.location.reload(); // Refresh to update counts

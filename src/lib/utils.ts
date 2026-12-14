@@ -80,3 +80,15 @@ export function getLocalDateString(d: Date | string = new Date()): string {
   return `${year}-${month}-${day}`;
 }
 
+/**
+ * Remove chaves zeradas de requested_items para reduzir tamanho do JSONB no banco.
+ */
+export function compactRequestedItems(items: Record<string, any>): Record<string, number> {
+  const compacted: Record<string, number> = {};
+  for (const [key, val] of Object.entries(items || {})) {
+    const qty = Number(val);
+    if (qty > 0) compacted[key] = qty;
+  }
+  return compacted;
+}
+

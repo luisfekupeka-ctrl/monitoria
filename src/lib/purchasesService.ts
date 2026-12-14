@@ -118,7 +118,12 @@ function saveLocalPurchases(list: PurchaseRequest[]) {
   }
 }
 
+let purchaseTableMissing = false;
+
 export async function fetchPurchaseRequests(): Promise<PurchaseRequest[]> {
+  if (purchaseTableMissing) {
+    return getLocalPurchases();
+  }
   try {
     const { data, error } = await supabase
       .from('purchase_requests')
@@ -126,7 +131,11 @@ export async function fetchPurchaseRequests(): Promise<PurchaseRequest[]> {
       .order('created_at', { ascending: false });
 
     if (error) {
-      console.warn('Supabase purchase_requests query warning, using local cache:', error.message);
+      if (error.code === 'PGRST205' || error.message?.includes('does not exist') || error.message?.includes('404')) {
+        purchaseTableMissing = true;
+      } else {
+        console.warn('Supabase purchase_requests query warning, using local cache:', error.message);
+      }
       return getLocalPurchases();
     }
 

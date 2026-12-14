@@ -33,7 +33,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
   const fetchActiveLoans = useCallback(async () => {
     const { data } = await supabase
       .from('loans')
-      .select('*, loan_items(notebook_code)')
+      .select('id, beneficiary_name, loan_items(notebook_code)')
       .eq('status', 'active');
 
     if (data) {

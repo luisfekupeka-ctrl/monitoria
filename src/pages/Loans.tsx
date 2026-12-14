@@ -29,7 +29,7 @@ import { Beneficiary, Notebook, Loan } from '../types';
 import { useAuth } from '../contexts/AuthContext';
 import { useNotification } from '../contexts/NotificationContext';
 import { cn, formatDate, formatTime, getTimezoneOffset, formatReturnDate, getLocalDateString } from '../lib/utils';
-import { supabase } from '../lib/supabase';
+import { supabase, fetchAllRows } from '../lib/supabase';
 
 function getWeekdayName(dateStr: string) {
   if (!dateStr) return '';
@@ -133,21 +133,29 @@ export function Loans() {
   const inputRef = useRef<HTMLInputElement>(null);
 
   const debounceTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const needsPastData =
+    requestDateFilterMode === 'past' ||
+    requestDateFilterMode === 'all' ||
+    requestDateFilterMode === 'custom' ||
+    scheduleDateFilterMode === 'all' ||
+    scheduleDateFilterMode === 'custom';
+  const needsPastDataRef = useRef(needsPastData);
+  needsPastDataRef.current = needsPastData;
 
   const debouncedFetchData = () => {
     if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
     debounceTimerRef.current = setTimeout(() => {
       fetchData();
-    }, 400);
+    }, 500);
   };
 
   useEffect(() => {
     fetchData();
 
-    // Auto-polling interval every 45 seconds to ensure synchronization without overloading
+    // Auto-polling interval every 2 minutes (Realtime handles live updates)
     const pollInterval = setInterval(() => {
       fetchData();
-    }, 45000);
+    }, 120000);
 
     // Supabase Realtime channel for instant reactive updates with debounced re-fetch
     const channel = supabase
@@ -172,6 +180,12 @@ export function Loans() {
       supabase.removeChannel(channel);
     };
   }, []);
+
+  useEffect(() => {
+    if (needsPastData) {
+      fetchData();
+    }
+  }, [needsPastData]);
 
   // Automation Effect: Automatically start schedules when the time comes
   useEffect(() => {
@@ -207,30 +221,29 @@ export function Loans() {
 
   const fetchData = async () => {
     const today = new Date();
-    // Query from 3 months ago onward to keep history without losing recent/upcoming requests
-    const cutoffDate = getLocalDateString(new Date(today.getFullYear(), today.getMonth() - 3, 1));
+    const todayStr = getLocalDateString(today);
+    // Load only from today onward by default; load up to 3 months back only when past/all filters are active
+    const cutoffDate = needsPastDataRef.current
+      ? getLocalDateString(new Date(today.getFullYear(), today.getMonth() - 3, 1))
+      : todayStr;
 
     try {
       const [pRes, nRes, lRes, sRes, trRes] = await Promise.all([
-        supabase.from('professors').select('*'),
-        supabase.from('notebooks').select('*'),
-        supabase.from('loans').select('*, loan_items(notebook_code)').order('loan_date', { ascending: false }).limit(200),
-        supabase.from('schedules').select('*').gte('scheduled_date', cutoffDate).order('scheduled_date', { ascending: true }).order('start_time', { ascending: true }).limit(2000),
-        supabase.from('teacher_requests').select('*, professor:professors(name)').gte('scheduled_date', cutoffDate).order('scheduled_date', { ascending: true }).order('start_time', { ascending: true }).limit(2000)
+        supabase.from('professors').select('id, name, type, department, phone').order('name'),
+        fetchAllRows<any>('notebooks', 'id, code, type, status, laboratory', { orderBy: 'code' }),
+        supabase.from('loans').select('id, beneficiary_id, beneficiary_name, loan_date, return_date, return_deadline, operator_id, operator_name, status, loan_items(notebook_code)').order('loan_date', { ascending: false }).limit(100),
+        supabase.from('schedules').select('id, professor_id, equipment_codes, scheduled_date, start_time, return_deadline, status, created_by').gte('scheduled_date', cutoffDate).order('scheduled_date', { ascending: true }).order('start_time', { ascending: true }).limit(1000),
+        supabase.from('teacher_requests').select('id, professor_id, requested_items, scheduled_date, start_time, return_deadline, destination, observations, status, created_at, professor:professors(name)').gte('scheduled_date', cutoffDate).order('scheduled_date', { ascending: true }).order('start_time', { ascending: true }).limit(1000)
       ]);
 
-      if (pRes.data) setBeneficiaries(pRes.data);
+      if (pRes.data) setBeneficiaries(pRes.data as Beneficiary[]);
       if (nRes.data) {
         const sortedNotebooks = [...nRes.data]
           .sort((a, b) => {
             const codeA = (a.code || '').trim().toUpperCase();
             const codeB = (b.code || '').trim().toUpperCase();
             return codeA.localeCompare(codeB, undefined, { numeric: true });
-          })
-          .map(n => ({
-            ...n,
-            createdBy: n.created_by
-          }));
+          });
         setNotebooks(sortedNotebooks);
       }
       if (lRes.data) {
@@ -252,10 +265,10 @@ export function Loans() {
         setSchedules(sRes.data);
       }
       
-      let rawTrData = trRes.data;
+      let rawTrData: any[] | null = trRes.data;
       if (!rawTrData && trRes.error) {
         console.warn("Retrying teacher_requests select without join:", trRes.error);
-        const fallback = await supabase.from('teacher_requests').select('*').gte('scheduled_date', cutoffDate).order('scheduled_date', { ascending: true }).limit(2000);
+        const fallback = await supabase.from('teacher_requests').select('id, professor_id, requested_items, scheduled_date, start_time, return_deadline, destination, observations, status, created_at').gte('scheduled_date', cutoffDate).order('scheduled_date', { ascending: true }).limit(1000);
         rawTrData = fallback.data;
       }
 

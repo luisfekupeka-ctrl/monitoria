@@ -18,13 +18,13 @@ import {
   Headphones,
   Tablet
 } from 'lucide-react';
-import { motion, AnimatePresence } from 'motion/react';
+import { motion } from 'motion/react';
 import * as XLSX from 'xlsx';
 import { jsPDF } from 'jspdf';
 import 'jspdf-autotable';
 import { Notebook } from '../types';
 import { cn, getLocalDateString } from '../lib/utils';
-import { supabase } from '../lib/supabase';
+import { supabase, fetchAllRows } from '../lib/supabase';
 import { useAuth } from '../contexts/AuthContext';
 
 export function Notebooks() {
@@ -65,7 +65,7 @@ export function Notebooks() {
   };
 
   const fetchNotebooks = async () => {
-    const { data } = await supabase.from('notebooks').select('*');
+    const { data } = await fetchAllRows<any>('notebooks', 'id, code, type, status, created_by, laboratory', { orderBy: 'code' });
     if (data) {
       const sortedData = [...data].sort((a, b) => {
         const codeA = (a.code || '').trim().toUpperCase();
@@ -460,16 +460,11 @@ export function Notebooks() {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              <AnimatePresence mode="popLayout" initial={false}>
-                {filteredNotebooks.map((notebook) => (
-                  <motion.tr 
-                    key={notebook.id}
-                    layout
-                    initial={{ opacity: 0 }}
-                    animate={{ opacity: 1 }}
-                    exit={{ opacity: 0 }}
-                    className="hover:bg-slate-50/50 transition-colors"
-                  >
+              {filteredNotebooks.map((notebook) => (
+                <tr
+                  key={notebook.id}
+                  className="hover:bg-slate-50/50 transition-colors"
+                >
                   <td className="px-6 py-4">
                     <span className="font-mono font-bold text-sm text-slate-900">{notebook.code}</span>
                   </td>
@@ -515,24 +510,18 @@ export function Notebooks() {
                       )}
                     </div>
                   </td>
-                  </motion.tr>
-                ))}
-              </AnimatePresence>
+                </tr>
+              ))}
             </tbody>
           </table>
         </div>
 
         <div className="lg:hidden space-y-4 pb-32">
-          <AnimatePresence mode="popLayout" initial={false}>
-            {filteredNotebooks.map((notebook) => (
-              <motion.div 
-                key={notebook.id}
-                layout
-                initial={{ opacity: 0, scale: 0.95 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={{ opacity: 0, scale: 0.95 }}
-                className="bg-white rounded-3xl border border-slate-200 shadow-xl shadow-slate-200/40 overflow-hidden relative"
-              >
+          {filteredNotebooks.map((notebook) => (
+            <div
+              key={notebook.id}
+              className="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden relative"
+            >
                 <div className="p-5">
                   <div className="flex items-start justify-between gap-4 mb-4">
                     <div className="flex items-center gap-3 min-w-0">
@@ -595,9 +584,8 @@ export function Notebooks() {
                     )}
                   </div>
                 </div>
-              </motion.div>
+              </div>
             ))}
-          </AnimatePresence>
         </div>
       </div>
 

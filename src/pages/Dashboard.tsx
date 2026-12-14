@@ -14,51 +14,43 @@ import {
   CheckCircle2
 } from 'lucide-react';
 import { motion } from 'motion/react';
-import { Product, Loan, Notebook } from '../types';
+import { Loan } from '../types';
 import { cn, formatDate, formatTime, getLocalDateString } from '../lib/utils';
-import { supabase } from '../lib/supabase';
+import { supabase, fetchAllRows } from '../lib/supabase';
 import { QRCodeSVG } from 'qrcode.react';
 import { Bell, Copy, Check as CheckIcon, ShoppingBag, QrCode } from 'lucide-react';
 import { fetchPurchaseRequests } from '../lib/purchasesService';
 
 export function Dashboard() {
-  const [products, setProducts] = useState<Product[]>([]);
+  const [lowStockCount, setLowStockCount] = useState(0);
+  const [availableNotebooks, setAvailableNotebooks] = useState(0);
+  const [loanedNotebooks, setLoanedNotebooks] = useState(0);
   const [loans, setLoans] = useState<Loan[]>([]);
-  const [notebooks, setNotebooks] = useState<Notebook[]>([]);
   const [todayRequests, setTodayRequests] = useState<any[]>([]);
-  const [todaySchedules, setTodaySchedules] = useState<any[]>([]);
   const [pendingPurchasesCount, setPendingPurchasesCount] = useState<number>(0);
   const [activeToken, setActiveToken] = useState('initial-portal-access');
   const [isRotating, setIsRotating] = useState(false);
 
   useEffect(() => {
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+
     const fetchData = async () => {
       try {
         const todayStr = getLocalDateString();
-        const [pRes, lRes, nRes, trRes, sRes, profsRes] = await Promise.all([
-          supabase.from('products').select('*'),
-          supabase.from('loans').select('*, loan_items(notebook_code)'),
-          supabase.from('notebooks').select('*'),
-          supabase.from('teacher_requests').select('*, professor:professors(name)').eq('scheduled_date', todayStr).order('start_time', { ascending: true }),
-          supabase.from('schedules').select('*').eq('scheduled_date', todayStr).order('start_time', { ascending: true }),
-          supabase.from('professors').select('id, name')
+        const [pRes, lRes, nRes, trRes, settingsRes] = await Promise.all([
+          fetchAllRows<{ quantity: number; min_quantity: number }>('products', 'quantity, min_quantity', { orderBy: 'id' }),
+          supabase.from('loans').select('id, beneficiary_id, beneficiary_name, loan_date, operator_id, operator_name, status, loan_items(notebook_code)').eq('status', 'active').order('loan_date', { ascending: false }),
+          fetchAllRows<{ status: string }>('notebooks', 'status', { orderBy: 'id' }),
+          supabase.from('teacher_requests').select('id, professor_id, requested_items, start_time, return_deadline, destination, observations, status, professor:professors(name)').eq('scheduled_date', todayStr).order('start_time', { ascending: true }),
+          supabase.from('system_settings').select('value').eq('key', 'active_request_token').maybeSingle()
         ]);
 
         if (pRes.data) {
-          setProducts(pRes.data.map(p => ({
-            ...p,
-            minQuantity: p.min_quantity
-          })));
+          setLowStockCount(pRes.data.filter(p => (p.quantity ?? 0) <= (p.min_quantity ?? 0)).length);
         }
 
-        const { data: settingsData } = await supabase
-          .from('system_settings')
-          .select('value')
-          .eq('key', 'active_request_token')
-          .single();
-        
-        if (settingsData?.value?.token) {
-          setActiveToken(settingsData.value.token);
+        if (settingsRes.data?.value?.token) {
+          setActiveToken(settingsRes.data.value.token);
         }
 
         if (lRes.data) {
@@ -67,7 +59,6 @@ export function Dashboard() {
             beneficiaryId: l.beneficiary_id,
             beneficiaryName: l.beneficiary_name || 'N/A',
             loanDate: l.loan_date,
-            returnDate: l.return_date,
             operatorId: l.operator_id || l.beneficiary_id,
             operatorName: l.operator_name || 'Monitor',
             items: Array.isArray(l.loan_items) ? l.loan_items.map((item: any) => item.notebook_code) : []
@@ -75,71 +66,64 @@ export function Dashboard() {
         }
 
         if (nRes.data) {
-          setNotebooks(nRes.data);
+          setAvailableNotebooks(nRes.data.filter(n => n.status === 'available').length);
+          setLoanedNotebooks(nRes.data.filter(n => n.status === 'loaned').length);
         }
 
         let rawTrData = trRes.data;
         if (!rawTrData && trRes.error) {
-          const fallback = await supabase.from('teacher_requests').select('*').eq('scheduled_date', todayStr).order('start_time', { ascending: true });
-          rawTrData = fallback.data;
+          const [fallback, profsRes] = await Promise.all([
+            supabase.from('teacher_requests').select('id, professor_id, requested_items, start_time, return_deadline, destination, observations, status').eq('scheduled_date', todayStr).order('start_time', { ascending: true }),
+            supabase.from('professors').select('id, name')
+          ]);
+          const profMap = Object.fromEntries((profsRes.data || []).map((p: any) => [p.id, p.name]));
+          rawTrData = (fallback.data || []).map((r: any) => ({
+            ...r,
+            professor: { name: profMap[r.professor_id] || 'Professor' }
+          }));
         }
 
         if (rawTrData) {
-          const profMap = Object.fromEntries((profsRes.data || []).map((p: any) => [p.id, p.name]));
           setTodayRequests(rawTrData.map((r: any) => ({
             ...r,
-            professor: r.professor?.name ? r.professor : { name: profMap[r.professor_id] || 'Professor' }
+            professor: r.professor?.name ? r.professor : { name: 'Professor' }
           })));
         }
 
-        if (sRes.data) {
-          setTodaySchedules(sRes.data);
-        }
-
         const purchasesData = await fetchPurchaseRequests();
-        const pendingPurchases = purchasesData.filter(p => p.status === 'pending');
-        setPendingPurchasesCount(pendingPurchases.length);
+        setPendingPurchasesCount(purchasesData.filter(p => p.status === 'pending').length);
       } catch (err) {
         console.error("Error fetching dashboard data:", err);
       }
     };
 
+    const debouncedFetch = () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(fetchData, 500);
+    };
+
     fetchData();
 
-    // Auto-polling interval every 20s
-    const pollInterval = setInterval(() => {
-      fetchData();
-    }, 20000);
+    // Fallback polling every 2 minutes (Realtime handles immediate updates)
+    const pollInterval = setInterval(fetchData, 120000);
 
     // Supabase Realtime channel for instant reactive updates
     const channel = supabase
       .channel('dashboard-realtime-sync')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'teacher_requests' }, () => {
-        fetchData();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'purchase_requests' }, () => {
-        fetchData();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'schedules' }, () => {
-        fetchData();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'loans' }, () => {
-        fetchData();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'notebooks' }, () => {
-        fetchData();
-      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'teacher_requests' }, debouncedFetch)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'purchase_requests' }, debouncedFetch)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'loans' }, debouncedFetch)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'notebooks' }, debouncedFetch)
       .subscribe();
 
     return () => {
       clearInterval(pollInterval);
+      if (debounceTimer) clearTimeout(debounceTimer);
       supabase.removeChannel(channel);
     };
   }, []);
 
-  const availableNotebooks = (notebooks || []).filter(n => n.status === 'available').length;
-  const loanedNotebooks = (notebooks || []).filter(n => n.status === 'loaned').length;
-  const lowStockProducts = (products || []).filter(p => (p.quantity ?? 0) <= (p.minQuantity ?? 0)).length;
+  const lowStockProducts = lowStockCount;
   const recentMovements = 28; // Mocked for now
 
   const stats = [

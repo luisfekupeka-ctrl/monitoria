@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { supabase } from '../lib/supabase';
+import { supabase, fetchAllRows } from '../lib/supabase';
 import { 
   Laptop, 
   Mouse, 
@@ -31,7 +31,7 @@ import {
   Check
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { cn, formatDate, formatTime, getLocalDateString } from '../lib/utils';
+import { cn, formatDate, formatTime, getLocalDateString, compactRequestedItems } from '../lib/utils';
 
 interface EquipmentItem {
   id: string;
@@ -262,12 +262,14 @@ export default function TeacherRequest() {
   }, [scheduledDate]);
 
   const fetchAvailability = async () => {
-    const { data: notebooksData } = await supabase.from('notebooks').select('*');
-    const { data: requestsData } = await supabase
-      .from('teacher_requests')
-      .select('*, professor:professors(name)')
-      .eq('scheduled_date', scheduledDate)
-      .in('status', ['pending', 'approved', 'prepared']);
+    const [{ data: notebooksData }, { data: requestsData }] = await Promise.all([
+      fetchAllRows<{ type: string; status: string }>('notebooks', 'type, status', { orderBy: 'id' }),
+      supabase
+        .from('teacher_requests')
+        .select('id, professor_id, requested_items, start_time, return_deadline, status, professor:professors(name)')
+        .eq('scheduled_date', scheduledDate)
+        .in('status', ['pending', 'approved', 'prepared'])
+    ]);
 
     if (requestsData) setDayRequests(requestsData);
 
@@ -451,10 +453,11 @@ export default function TeacherRequest() {
     }
 
     try {
+      const compactItems = compactRequestedItems(requestedItems);
       if (editingRequestId) {
         const payload: any = {
           professor_id: selectedProfessorId,
-          requested_items: requestedItems,
+          requested_items: compactItems,
           scheduled_date: scheduledDate,
           start_time: startTime,
           return_deadline: returnDeadline || null,
@@ -467,7 +470,7 @@ export default function TeacherRequest() {
       } else {
         const payloads = targetDates.map(dateStr => ({
           professor_id: selectedProfessorId,
-          requested_items: requestedItems,
+          requested_items: compactItems,
           scheduled_date: dateStr,
           start_time: startTime,
           return_deadline: returnDeadline || null,
