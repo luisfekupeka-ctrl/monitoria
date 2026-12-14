@@ -121,6 +121,7 @@ export function Loans() {
   const [startTime, setStartTime] = useState('');
   const [prepareSearchTerm, setPrepareSearchTerm] = useState('');
   const [isAutoStarting, setIsAutoStarting] = useState(false);
+  const [isReturningAll, setIsReturningAll] = useState(false);
 
   useEffect(() => {
     if (isScheduleReplicating) {
@@ -535,6 +536,58 @@ export function Loans() {
     } catch (err) {
       console.error('Error in handleReturnAll:', err);
       setError('Erro ao processar devolução total.');
+    }
+  };
+
+  const handleReturnEveryActiveLoan = async () => {
+    if (isReturningAll || activeLoans.length === 0) return;
+
+    const totalItems = activeLoans.reduce((acc, l) => acc + (l.items?.length || 0), 0);
+    if (!confirm(`Confirmar devolução simultânea de TODOS os ${activeLoans.length} empréstimos ativos (${totalItems} equipamentos)?`)) {
+      return;
+    }
+
+    setIsReturningAll(true);
+    setError('');
+    try {
+      const codeSet = new Set<string>();
+      for (const loan of activeLoans) {
+        for (const code of loan.items || []) {
+          if (code) codeSet.add(code.trim().toUpperCase());
+        }
+      }
+
+      const notebookIds = notebooks
+        .filter(n => codeSet.has((n.code || '').trim().toUpperCase()))
+        .map(n => n.id);
+
+      for (let i = 0; i < notebookIds.length; i += 100) {
+        const chunk = notebookIds.slice(i, i + 100);
+        const { error: nbError } = await supabase
+          .from('notebooks')
+          .update({ status: 'available' })
+          .in('id', chunk);
+        if (nbError) throw nbError;
+      }
+
+      const loanIds = activeLoans.map(l => l.id);
+      const returnTimestamp = new Date().toISOString();
+      for (let i = 0; i < loanIds.length; i += 100) {
+        const chunk = loanIds.slice(i, i + 100);
+        const { error: loanError } = await supabase
+          .from('loans')
+          .update({ status: 'returned', return_date: returnTimestamp })
+          .in('id', chunk);
+        if (loanError) throw loanError;
+      }
+
+      setSuccess(`Todos os ${activeLoans.length} empréstimos ativos (${totalItems} equipamentos) foram devolvidos com sucesso!`);
+      fetchData();
+    } catch (err) {
+      console.error('Error in handleReturnEveryActiveLoan:', err);
+      setError('Erro ao devolver todos os empréstimos ativos.');
+    } finally {
+      setIsReturningAll(false);
     }
   };
 
@@ -1218,6 +1271,18 @@ export function Loans() {
                    </button>
                  )}
                </div>
+             )}
+
+             {activeTab === 'ativos' && activeLoans.length > 0 && (
+               <button
+                 onClick={handleReturnEveryActiveLoan}
+                 disabled={isReturningAll}
+                 className="px-3 md:px-4 py-1.5 md:py-2 bg-emerald-500 hover:bg-emerald-600 disabled:opacity-50 text-white rounded-full text-[9px] md:text-[10px] font-black uppercase tracking-widest transition-all shadow-md shadow-emerald-500/20 flex items-center gap-2 touch-manipulation"
+                 title="Devolver todos os empréstimos ativos ao mesmo tempo"
+               >
+                 <CheckCircle2 size={14} />
+                 {isReturningAll ? 'Devolvendo...' : 'Devolver Tudo'}
+               </button>
              )}
 
              {activeTab === 'historico' && history.length > 0 && (
